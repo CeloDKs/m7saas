@@ -1,0 +1,557 @@
+// ============================================================================
+//  M7 SaaS — Plataforma para restaurantes, espetarias, bares e lanchonetes
+//  Prisma Schema — Multi-tenant (shared DB, isolamento por companyId)
+//
+//  Convenções (consistentes com seus projetos anteriores):
+//    - Valores monetários: SEMPRE Int em CENTAVOS (ex: R$ 12,50 => 1250)
+//    - Quantidades:        Decimal(14,3)
+//    - Soft-delete:        campo deletedAt (null = ativo) em entidades sensíveis a histórico
+//    - Isolamento tenant:  companyId em TODA tabela operacional + índices
+//    - Auth.js v5:         modelos User/Account/Session/VerificationToken padrão
+// ============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL") // Neon: usado por migrations (sem pooling)
+}
+
+// ============================================================================
+//  ENUMS
+// ============================================================================
+
+enum PlanTier {
+  STARTER
+  PRO
+  PREMIUM
+}
+
+enum SubscriptionStatus {
+  TRIAL
+  ACTIVE
+  PENDING
+  OVERDUE
+  CANCELED
+}
+
+enum PaymentMethod {
+  PIX
+  CARD
+  CASH
+}
+
+enum PaymentStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  REFUNDED
+  CANCELED
+}
+
+enum UserRole {
+  MASTER // proprietário da PLATAFORMA (acesso ao Dashboard Master). companyId = null
+  OWNER // proprietário do estabelecimento
+  MANAGER // gerente
+  WAITER // garçom
+  KITCHEN // cozinha
+  CASHIER // caixa
+}
+
+enum TableStatus {
+  FREE
+  OCCUPIED
+  AWAITING_BILL
+}
+
+enum OrderStatus {
+  // Comanda
+  OPEN
+  CLOSED
+  CANCELED
+}
+
+enum OrderItemStatus {
+  // Trilha cozinha (KDS)
+  RECEIVED
+  PREPARING
+  READY
+  DELIVERED
+  CANCELED
+}
+
+enum StockMovementType {
+  IN // entrada / compra / reposição manual
+  OUT // saída por venda
+  ADJUSTMENT // ajuste manual
+  REVERSAL // estorno (cancelamento de venda)
+}
+
+enum CashSessionStatus {
+  OPEN
+  CLOSED
+}
+
+enum CashTxnType {
+  INFLOW // entrada
+  OUTFLOW // saída
+}
+
+enum CashTxnCategory {
+  SALE
+  SUPPLY_PURCHASE
+  EXPENSE
+  WITHDRAWAL
+  DEPOSIT
+  OTHER
+}
+
+// ============================================================================
+//  PLATAFORMA / TENANT
+// ============================================================================
+
+model Plan {
+  id        String   @id @default(cuid())
+  tier      PlanTier @unique
+  name      String
+  // Preço mensal em centavos
+  priceCents Int
+  // Limites do plano (controle automático)
+  maxTables       Int
+  maxUsers        Int
+  maxProducts     Int
+  // Feature flags por plano
+  hasReports      Boolean @default(true)
+  hasStock        Boolean @default(true)
+  hasKitchenKds   Boolean @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  subscriptions Subscription[]
+
+  @@map("plans")
+}
+
+model Company {
+  id           String   @id @default(cuid())
+  name         String
+  // Identificador para URL pública do cardápio (ex: app.com/menu/<slug>/mesa-1)
+  slug         String   @unique
+  cnpj         String?
+  phone        String?
+  email        String?
+  // Vercel Blob URLs
+  logoUrl      String?
+  bannerUrl    String?
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime? // soft-delete
+
+  // Relations (todas escopadas por esta company)
+  users          User[]
+  subscription   Subscription?
+  tables         RestaurantTable[]
+  categories     Category[]
+  products       Product[]
+  orders         Order[]
+  stockItems     StockItem[]
+  stockMovements StockMovement[]
+  cashSessions   CashSession[]
+  auditLogs      AuditLog[]
+  payments       Payment[]
+
+  @@index([slug])
+  @@index([deletedAt])
+  @@map("companies")
+}
+
+model Subscription {
+  id        String             @id @default(cuid())
+  companyId String             @unique
+  company   Company            @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  planId    String
+  plan      Plan               @relation(fields: [planId], references: [id])
+  status    SubscriptionStatus @default(TRIAL)
+
+  trialEndsAt        DateTime?
+  currentPeriodEnd   DateTime?
+  // Mercado Pago
+  mpPreapprovalId    String?   @unique // id da assinatura recorrente no MP
+  mpPayerId          String?
+
+  canceledAt DateTime?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  payments Payment[]
+
+  @@index([companyId])
+  @@index([status])
+  @@map("subscriptions")
+}
+
+model Payment {
+  id             String        @id @default(cuid())
+  companyId      String
+  company        Company       @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  subscriptionId String?
+  subscription   Subscription? @relation(fields: [subscriptionId], references: [id])
+
+  amountCents Int
+  method      PaymentMethod
+  status      PaymentStatus @default(PENDING)
+
+  // Mercado Pago
+  mpPaymentId   String? @unique
+  mpStatusDetail String?
+  pixQrCode      String? // copia-e-cola
+  pixQrCodeB64   String? // imagem base64 do QR
+
+  paidAt    DateTime?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  @@index([companyId])
+  @@index([subscriptionId])
+  @@index([status])
+  @@map("payments")
+}
+
+// ============================================================================
+//  AUTH.js v5  (modelos padrão + extensões de tenant/role)
+// ============================================================================
+
+model User {
+  id            String    @id @default(cuid())
+  name          String?
+  email         String    @unique
+  emailVerified DateTime?
+  passwordHash  String? // bcrypt — login por credenciais
+  image         String?
+
+  role      UserRole @default(OWNER)
+  // MASTER tem companyId = null. Demais perfis pertencem a uma company.
+  companyId String?
+  company   Company? @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  isActive  Boolean   @default(true)
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime? // soft-delete
+
+  accounts Account[]
+  sessions Session[]
+  auditLogs AuditLog[]
+
+  @@index([companyId])
+  @@index([email])
+  @@map("users")
+}
+
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  user              User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String? @db.Text
+  access_token      String? @db.Text
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String? @db.Text
+  session_state     String?
+
+  @@unique([provider, providerAccountId])
+  @@map("accounts")
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expires      DateTime
+
+  @@map("sessions")
+}
+
+model VerificationToken {
+  identifier String
+  token      String   @unique
+  expires    DateTime
+
+  @@unique([identifier, token])
+  @@map("verification_tokens")
+}
+
+// ============================================================================
+//  MESAS + QR CODE
+// ============================================================================
+
+model RestaurantTable {
+  id        String      @id @default(cuid())
+  companyId String
+  company   Company     @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  number    Int // número/identificação da mesa
+  label     String? // apelido opcional ("Varanda 1")
+  status    TableStatus @default(FREE)
+  seats     Int?        @default(4)
+
+  // QR aponta para /menu/<companySlug>/mesa-<number>; armazenamos o token público
+  qrToken   String      @unique @default(cuid())
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  orders Order[]
+
+  @@unique([companyId, number])
+  @@index([companyId])
+  @@index([status])
+  @@map("restaurant_tables")
+}
+
+// ============================================================================
+//  CARDÁPIO
+// ============================================================================
+
+model Category {
+  id        String  @id @default(cuid())
+  companyId String
+  company   Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  name      String // Espetos, Bebidas, Lanches, Porções, Adicionais...
+  sortOrder Int     @default(0)
+  isActive  Boolean @default(true)
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  products Product[]
+
+  @@index([companyId])
+  @@map("categories")
+}
+
+model Product {
+  id          String   @id @default(cuid())
+  companyId   String
+  company     Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  categoryId  String?
+  category    Category? @relation(fields: [categoryId], references: [id])
+
+  name        String
+  description String?
+  priceCents  Int
+  imageUrl    String? // Vercel Blob
+  isAvailable Boolean  @default(true)
+  sortOrder   Int      @default(0)
+
+  // Vínculo opcional com item de estoque (baixa automática ao vender)
+  stockItemId String?
+  stockItem   StockItem? @relation(fields: [stockItemId], references: [id])
+  // Quanto de estoque cada unidade vendida consome
+  stockPerUnit Decimal?  @db.Decimal(14, 3)
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  orderItems OrderItem[]
+
+  @@index([companyId])
+  @@index([categoryId])
+  @@map("products")
+}
+
+// ============================================================================
+//  COMANDAS / PEDIDOS
+// ============================================================================
+
+model Order {
+  id        String      @id @default(cuid())
+  companyId String
+  company   Company     @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  tableId   String?
+  table     RestaurantTable? @relation(fields: [tableId], references: [id])
+
+  status      OrderStatus @default(OPEN)
+  // Snapshot do total em centavos (recalculado a cada item)
+  totalCents  Int         @default(0)
+
+  // Quem abriu (garçom) — opcional p/ pedidos via QR do cliente
+  openedById  String?
+  notes       String?
+
+  openedAt  DateTime  @default(now())
+  closedAt  DateTime?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  items OrderItem[]
+
+  @@index([companyId])
+  @@index([tableId])
+  @@index([status])
+  @@map("orders")
+}
+
+model OrderItem {
+  id        String  @id @default(cuid())
+  companyId String // desnormalizado p/ isolamento e queries diretas
+  orderId   String
+  order     Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  productId String
+  product   Product @relation(fields: [productId], references: [id])
+
+  // Snapshots no momento do pedido (preço pode mudar depois)
+  nameSnapshot   String
+  unitPriceCents Int
+  quantity       Decimal @db.Decimal(14, 3)
+  notes          String? // observações do item
+
+  status OrderItemStatus @default(RECEIVED)
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  @@index([companyId])
+  @@index([orderId])
+  @@index([status])
+  @@map("order_items")
+}
+
+// ============================================================================
+//  ESTOQUE
+// ============================================================================
+
+model StockItem {
+  id        String  @id @default(cuid())
+  companyId String
+  company   Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  name       String
+  category   String? // categoria livre do insumo
+  unit       String // un, kg, g, l, ml...
+  // Custo unitário em centavos (opcional)
+  costCents  Int?
+  quantity   Decimal @db.Decimal(14, 3) @default(0)
+  minQuantity Decimal @db.Decimal(14, 3) @default(0) // alerta de estoque baixo
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  products  Product[]
+  movements StockMovement[]
+
+  @@index([companyId])
+  @@map("stock_items")
+}
+
+model StockMovement {
+  id          String            @id @default(cuid())
+  companyId   String
+  company     Company           @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  stockItemId String
+  stockItem   StockItem         @relation(fields: [stockItemId], references: [id], onDelete: Cascade)
+
+  type        StockMovementType
+  quantity    Decimal           @db.Decimal(14, 3) // sempre positivo; o tipo define o sinal
+  // Saldo após a movimentação (auditoria)
+  balanceAfter Decimal          @db.Decimal(14, 3)
+  reason      String?
+  // Origem (ex: orderItemId que gerou a baixa)
+  refType     String?
+  refId       String?
+
+  createdAt DateTime @default(now())
+
+  @@index([companyId])
+  @@index([stockItemId])
+  @@index([createdAt])
+  @@map("stock_movements")
+}
+
+// ============================================================================
+//  CAIXA
+// ============================================================================
+
+model CashSession {
+  id        String            @id @default(cuid())
+  companyId String
+  company   Company           @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  status         CashSessionStatus @default(OPEN)
+  openingCents   Int               @default(0) // fundo de troco
+  closingCents   Int? // valor contado no fechamento
+  openedById     String?
+  closedById     String?
+
+  openedAt  DateTime  @default(now())
+  closedAt  DateTime?
+
+  transactions CashTransaction[]
+
+  @@index([companyId])
+  @@index([status])
+  @@map("cash_sessions")
+}
+
+model CashTransaction {
+  id            String          @id @default(cuid())
+  companyId     String
+  cashSessionId String
+  cashSession   CashSession     @relation(fields: [cashSessionId], references: [id], onDelete: Cascade)
+
+  type        CashTxnType
+  category    CashTxnCategory
+  method      PaymentMethod?  // como entrou/saiu (PIX/dinheiro/cartão)
+  amountCents Int
+  description String?
+  // Origem (ex: orderId fechado)
+  refType     String?
+  refId       String?
+
+  createdAt DateTime @default(now())
+
+  @@index([companyId])
+  @@index([cashSessionId])
+  @@index([createdAt])
+  @@map("cash_transactions")
+}
+
+// ============================================================================
+//  AUDITORIA / LOGS
+// ============================================================================
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  companyId String?
+  company   Company? @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  userId    String?
+  user      User?    @relation(fields: [userId], references: [id])
+
+  action   String // ex: "order.close", "stock.adjust", "user.login"
+  entity   String? // ex: "Order"
+  entityId String?
+  metadata Json?
+  ip       String?
+
+  createdAt DateTime @default(now())
+
+  @@index([companyId])
+  @@index([userId])
+  @@index([action])
+  @@index([createdAt])
+  @@map("audit_logs")
+}
